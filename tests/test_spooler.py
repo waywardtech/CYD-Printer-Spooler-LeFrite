@@ -66,6 +66,26 @@ class SpoolerTest(unittest.TestCase):
 
     # ------------------------------------------------------------------ API
 
+    def test_concurrent_printer_updates(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def exercise(index):
+            name = f"test-printer-{index}"
+            job = {"id": name, "title": "Test"}
+            srv.note_printer("127.0.0.1", "test", name, job)
+            self.assertTrue(any(p["name"] == name and p["printing"] == job
+                                for p in srv.printer_status()))
+            srv.note_printed(name)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(exercise, range(50)))
+        states = [p for p in srv.printer_status() if p["name"].startswith("test-printer-")]
+        self.assertEqual(len(states), 50)
+        self.assertTrue(all(p["printing"] is None for p in states))
+        with srv.PRINTER_LOCK:
+            for p in states:
+                del srv.PRINTERS[p["name"]]
+
     def test_health(self):
         code, r = http("GET", self.base + "/health")
         self.assertEqual(code, 200)

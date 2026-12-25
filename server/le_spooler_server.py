@@ -332,6 +332,7 @@ def reprint(job_id: str):
 
 
 # Which printers are collecting jobs? Anything that polls /next counts.
+PRINTER_LOCK = threading.Lock()
 PRINTERS = {}  # name -> {"address", "agent", "last_seen", "job": {"id", "title"} | None}
 PRINTER_ONLINE_SECONDS = 30
 PRINTER_BUSY_SECONDS = 30 * 60  # a printer mid-job doesn't poll; it's still there for this long
@@ -341,22 +342,26 @@ def note_printer(address: str, agent: str, name: str = "", job=None) -> None:
     if not name:
         name = "CYD" if "ESP32" in agent else (agent.split("/")[0] or "printer")
         name = f"{name} @ {address}"
-    PRINTERS[name] = {"address": address, "agent": agent, "last_seen": time.time(),
-                      "job": {"id": job["id"], "title": job.get("title", "")} if job else None}
+    with PRINTER_LOCK:
+        PRINTERS[name] = {"address": address, "agent": agent, "last_seen": time.time(),
+                          "job": {"id": job["id"], "title": job.get("title", "")} if job else None}
 
 
 def note_printed(job_id: str) -> None:
     """The printer that took this job has finished it."""
-    for p in PRINTERS.values():
-        if p.get("job") and p["job"]["id"] == job_id:
-            p["job"] = None
-            p["last_seen"] = time.time()
+    with PRINTER_LOCK:
+        for p in PRINTERS.values():
+            if p.get("job") and p["job"]["id"] == job_id:
+                p["job"] = None
+                p["last_seen"] = time.time()
 
 
 def printer_status() -> list:
     now = time.time()
     out = []
-    for name, p in sorted(PRINTERS.items(), key=lambda kv: -kv[1]["last_seen"]):
+    with PRINTER_LOCK:
+        printers = [(name, p.copy()) for name, p in PRINTERS.items()]
+    for name, p in sorted(printers, key=lambda kv: -kv[1]["last_seen"]):
         age = now - p["last_seen"]
         busy = p.get("job") is not None and age < PRINTER_BUSY_SECONDS
         if age < 24 * 3600:
