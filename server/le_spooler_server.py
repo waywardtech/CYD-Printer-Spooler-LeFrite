@@ -79,23 +79,25 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-_last_job_id = ""
+_last_job_ms = 0
 
 
 def new_job_id() -> str:
     """
     Sortable, human-readable id: YYYYMMDD-HHMMSS-mmm (UTC, milliseconds).
     Sorting ids == queue order, so /next can just take the smallest one.
-    Caller must hold SPOOL_LOCK; we wait out the millisecond to stay unique.
+    Caller holds SPOOL_LOCK. Advance a logical millisecond on collisions or
+    clock rollback so an NTP correction cannot stall the whole queue.
     """
-    global _last_job_id
+    global _last_job_ms
+    millis = max(time.time_ns() // 1_000_000, _last_job_ms + 1)
     while True:
-        now = time.time()
-        jid = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + f"-{int(now * 1000) % 1000:03d}"
-        if jid > _last_job_id and job_path(jid)[0] is None:
-            _last_job_id = jid
+        seconds, fraction = divmod(millis, 1000)
+        jid = time.strftime("%Y%m%d-%H%M%S", time.gmtime(seconds)) + f"-{fraction:03d}"
+        if job_path(jid)[0] is None and not (DELETED_DIR / f"{jid}.json").exists():
+            _last_job_ms = millis
             return jid
-        time.sleep(0.001)
+        millis += 1
 
 
 def ensure_dirs() -> None:
@@ -275,7 +277,6 @@ def enqueue(fields: dict) -> dict:
 
 def acknowledge(job_id: str):
     """Move a job to printed/. Idempotent: acking a printed job is OK."""
-    note_printed(job_id)
     with SPOOL_LOCK:
         path, status = job_path(job_id)
         if path is None:
@@ -289,6 +290,7 @@ def acknowledge(job_id: str):
         job["printed"] = utc_now()
         write_json_atomic(PRINTED_DIR / f"{job_id}.json", job)
         path.unlink()
+        clear_assignment(job_id)
         append_index({"event": "printed", "id": job_id, "printed": job["printed"]})
         job["status"] = "printed"
         return job
@@ -316,6 +318,7 @@ def move_job(job_id: str, action: str):
         with path.open("r", encoding="utf-8") as f:
             job = json.load(f)
         os.replace(path, dest / path.name)
+        clear_assignment(job_id)
         append_index({"event": action, "id": job_id, "at": utc_now()})
         job["status"] = new_status
         return job, None
@@ -336,6 +339,16 @@ PRINTER_LOCK = threading.Lock()
 PRINTERS = {}  # name -> {"address", "agent", "last_seen", "job": {"id", "title"} | None}
 PRINTER_ONLINE_SECONDS = 30
 PRINTER_BUSY_SECONDS = 30 * 60  # a printer mid-job doesn't poll; it's still there for this long
+
+
+# Guard leases with SPOOL_LOCK. Acquire PRINTER_LOCK second, never in reverse.
+LEASES = {}  # job id -> (printer identity, monotonic deadline)
+
+
+def clear_assignment(job_id):
+    """Caller holds SPOOL_LOCK."""
+    LEASES.pop(job_id, None)
+    note_printed(job_id)
 
 
 def note_printer(address: str, agent: str, name: str = "", job=None) -> None:
@@ -394,10 +407,26 @@ def list_jobs() -> list:
     return jobs
 
 
-def next_job():
-    """Oldest queued job. Uses directory listing so it works even if index is damaged."""
-    ids = sorted(p.stem for p in INCOMING_DIR.glob("*.json") if JOB_ID_RE.match(p.stem))
-    return load_job(ids[0]) if ids else None
+def poll_printer(address, agent, name):
+    """Reserve one job per printer. Retrying a lost response returns the same job."""
+    owner = (address, name or agent)
+    with SPOOL_LOCK:
+        now = time.monotonic()
+        retry = None
+        for jid, (printer, deadline) in list(LEASES.items()):
+            if deadline <= now or not (INCOMING_DIR / f"{jid}.json").exists():
+                clear_assignment(jid)
+            elif printer == owner:
+                retry = jid
+
+        jid = retry or min((p.stem for p in INCOMING_DIR.glob("*.json")
+                            if JOB_ID_RE.fullmatch(p.stem) and p.stem not in LEASES),
+                           default=None)
+        job = load_job(jid) if jid else None
+        if job:
+            LEASES[jid] = (owner, now + PRINTER_BUSY_SECONDS)
+        note_printer(address, agent, name, job)
+        return job
 
 
 # --------------------------------------------------------------------------
@@ -573,9 +602,8 @@ class SpoolerHandler(BaseHTTPRequestHandler):
 
             if parts == ["next"]:
                 # ?printer=NAME lets a client label itself (the web UI's virtual printer does)
-                job = next_job()
-                note_printer(self.client_address[0], self.headers.get("User-Agent", ""),
-                             (q.get("printer") or [""])[0][:60], job)
+                job = poll_printer(self.client_address[0], self.headers.get("User-Agent", ""),
+                                   (q.get("printer") or [""])[0][:60])
                 if job is None:
                     return self.send_empty(HTTPStatus.NO_CONTENT)
                 if fmt == "text":

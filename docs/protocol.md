@@ -87,7 +87,7 @@ so browser tools such as TurboWarp can call it.
 | POST | `/print` | Queue a job. **201** `{ok, id, job:{…metadata, chars}}`. 400 bad/empty, 413 over 1 MiB. |
 | GET | `/jobs` | `{ok, count, jobs:[{id, title, source, mode, style, created, status, chars, printed?}]}`, oldest first |
 | GET | `/jobs/<id>` | `{ok, job:{…, body, status}}`. `?format=text` returns the envelope, with header `X-Job-Id`. |
-| GET | `/next` | Oldest `queued` job: `{ok, job}`. **204 No Content** when the queue is empty. `?format=text` returns the envelope. |
+| GET | `/next` | Oldest available `queued` job or a retry of this printer�s current job: `{ok, job}`. **204 No Content** when no job is available. `?format=text` returns the envelope. |
 | POST | `/ack/<id>` | Mark printed and move it to `spool/printed/`. Idempotent: a repeat ack returns `already_acked: true`. 404 if unknown. |
 | POST | `/jobs/<id>/hold` | Park a queued job: `/next` skips it. 409 if it isn't queued. |
 | POST | `/jobs/<id>/release` | Put a held job back in the queue (keeps its place: ids sort by age). |
@@ -132,8 +132,16 @@ every POLL_INTERVAL_MS (default 3 s):
              POST /ack/<id>
 ```
 
-Delivery is **at-least-once**. If the CYD reboots mid-print, the job is still `queued`
-and gets printed again. That's the right failure mode for a printer.
+Delivery is **at-least-once**. Polling reserves a job for 30 minutes in this server process.
+The same printer receives its outstanding job again on retry. Other printers skip it.
+A printer is identified by address and the first 60 characters of its name, with the
+user agent as fallback. Give printers sharing an address distinct names. Use `/jobs`
+to inspect the queue without reserving work.
+
+Acknowledging, holding or deleting a job clears its reservation. Holding or deleting
+cannot stop a printer already in motion. A server restart clears all reservations.
+Duplicate output remains possible after a restart, a long print, a lost acknowledgment,
+or when two clients share an identity. Run one server process per spool directory.
 
 ## 3. Animation format (`.anim`)
 
