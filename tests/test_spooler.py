@@ -114,6 +114,59 @@ class SpoolerTest(unittest.TestCase):
         self.assertFalse((Path(TMP.name) / "incoming" / f"{jid}.json").exists())
         self.assertEqual(http("GET", self.base + "/next")[0], 204)
 
+    def test_parallel_printers_reserve_distinct_jobs_and_retry(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        ids = [http("POST", self.base + "/print", {"body": str(i)})[1]["id"] for i in range(2)]
+        urls = [self.base + "/next?printer=" + name for name in ("A", "B", "C")]
+        gate = threading.Barrier(3)
+
+        def poll(url):
+            gate.wait(timeout=5)
+            return http("GET", url)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(poll, urls))
+        try:
+            self.assertEqual(sorted(code for code, _ in results), [200, 200, 204])
+            self.assertCountEqual([r["job"]["id"] for code, r in results if code == 200], ids)
+            for url, (code, r) in zip(urls, results):
+                if code == 200:
+                    self.assertEqual(http("GET", url)[1]["job"]["id"], r["job"]["id"])
+        finally:
+            for jid in ids:
+                http("POST", f"{self.base}/ack/{jid}")
+        self.assertFalse(set(ids).intersection(srv.LEASES))
+
+    def test_lease_expiry_and_hold_release(self):
+        jid = http("POST", self.base + "/print", {"body": "first"})[1]["id"]
+        try:
+            self.assertEqual(http("GET", self.base + "/next?printer=A")[1]["job"]["id"], jid)
+            self.assertEqual(http("GET", self.base + "/next?printer=B")[0], 204)
+            with srv.SPOOL_LOCK:
+                srv.LEASES[jid] = (srv.LEASES[jid][0], -1)
+            self.assertEqual(http("GET", self.base + "/next?printer=B")[1]["job"]["id"], jid)
+            self.assertEqual(http("POST", f"{self.base}/jobs/{jid}/hold")[0], 200)
+            self.assertNotIn(jid, srv.LEASES)
+            self.assertEqual(http("POST", f"{self.base}/jobs/{jid}/release")[0], 200)
+            self.assertEqual(http("GET", self.base + "/next?printer=C")[1]["job"]["id"], jid)
+        finally:
+            http("POST", f"{self.base}/ack/{jid}")
+
+    def test_clock_rollback_does_not_block_or_reuse_deleted_job(self):
+        from unittest.mock import patch
+
+        with srv.SPOOL_LOCK, patch.object(srv, "_last_job_ms", 0):
+            with patch.object(srv.time, "time_ns", return_value=1_999_000_000):
+                self.assertEqual(srv.new_job_id(), "19700101-000001-999")
+            deleted = srv.DELETED_DIR / "19700101-000002-000.json"
+            deleted.touch(exist_ok=False)
+            try:
+                with patch.object(srv.time, "time_ns", return_value=0):
+                    self.assertEqual(srv.new_job_id(), "19700101-000002-001")
+            finally:
+                deleted.unlink()
+
     def test_queue_order_is_fifo_even_within_one_second(self):
         ids = [http("POST", self.base + "/print", {"body": f"job {i}"})[1]["id"] for i in range(6)]
         self.assertEqual(ids, sorted(ids))
