@@ -88,7 +88,7 @@ so browser tools such as TurboWarp can call it.
 | GET | `/jobs` | `{ok, count, jobs:[{id, title, source, mode, style, created, status, chars, printed?}]}`, oldest first |
 | GET | `/jobs/<id>` | `{ok, job:{â€¦, body, status}}`. `?format=text` returns the envelope, with header `X-Job-Id`. |
 | GET | `/next` | Oldest available `queued` job or a retry of this printer’s current job: `{ok, job}`. **204 No Content** when no job is available. `?format=text` returns the envelope. |
-| POST | `/ack/<id>` | Mark printed and move it to `spool/printed/`. Idempotent: a repeat ack returns `already_acked: true`. 404 if unknown. |
+| POST | `/ack/<id>` | Mark printed and move it to `spool/printed/`. The server moves the original before recording the print time. A metadata failure can leave a printed job without a timestamp. Retry the acknowledgment after an error. A repeat ack returns `already_acked: true`. 404 if unknown. |
 | POST | `/jobs/<id>/hold` | Park a queued job: `/next` skips it. 409 if it isn't queued. |
 | POST | `/jobs/<id>/release` | Put a held job back in the queue (keeps its place: ids sort by age). |
 | POST | `/jobs/<id>/printed` | Mark printed by hand (same as `/ack`). |

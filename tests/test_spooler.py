@@ -66,6 +66,32 @@ class SpoolerTest(unittest.TestCase):
 
     # ------------------------------------------------------------------ API
 
+    def test_interrupted_ack_does_not_offer_printed_job_again(self):
+        from unittest.mock import patch
+
+        job = srv.enqueue({"body": "print once"})
+        jid = job["id"]
+        self.assertEqual(http("GET", self.base + "/next")[1]["job"]["id"], jid)
+        with patch.object(srv, "write_json_atomic", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                srv.acknowledge(jid)
+        self.assertEqual(http("GET", self.base + "/next")[0], 204)
+        self.assertNotIn(jid, srv.LEASES)
+        self.assertEqual(srv.load_job(jid)["body"], job["body"])
+        self.assertTrue(srv.acknowledge(jid)["already_acked"])
+
+    def test_failed_ack_move_leaves_original_job_intact(self):
+        from unittest.mock import patch
+
+        job = srv.enqueue({"body": "still queued"})
+        with patch.object(srv.os, "replace", side_effect=OSError("move failed")):
+            with self.assertRaises(OSError):
+                srv.acknowledge(job["id"])
+        queued = srv.load_job(job["id"])
+        self.assertEqual(queued["status"], "queued")
+        self.assertNotIn("printed", queued)
+        self.assertEqual(queued["body"], job["body"])
+
     def test_concurrent_printer_updates(self):
         from concurrent.futures import ThreadPoolExecutor
 

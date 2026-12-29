@@ -288,9 +288,12 @@ def acknowledge(job_id: str):
         with path.open("r", encoding="utf-8") as f:
             job = json.load(f)
         job["printed"] = utc_now()
-        write_json_atomic(PRINTED_DIR / f"{job_id}.json", job)
-        path.unlink()
+        # The directory is authoritative. Retire the original in one rename
+        # before recording metadata so a disk-full error cannot requeue it.
+        destination = PRINTED_DIR / path.name
+        os.replace(path, destination)
         clear_assignment(job_id)
+        write_json_atomic(destination, job)
         append_index({"event": "printed", "id": job_id, "printed": job["printed"]})
         job["status"] = "printed"
         return job
